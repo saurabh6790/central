@@ -288,7 +288,7 @@ class TestFailureIsolation(SyncTestCase):
 		self.assertEqual(erpnext_sync.sync_invoice(self._invoice())["skipped"], "running")
 		self.assertEqual(self.remote.posted, [])
 
-	def test_backoff_grows_then_alerts_ops(self):
+	def test_backoff_grows_then_marks_the_sync_failed(self):
 		billing_team(TEAM, gstin=GSTIN)
 		inv = self._invoice()
 		results = []
@@ -298,10 +298,7 @@ class TestFailureIsolation(SyncTestCase):
 		self.assertEqual([r.get("backoff_seconds") for r in results[:2]], [60, 120])
 		doc = frappe.get_doc("Invoice", inv)
 		self.assertEqual((doc.status, doc.erpnext_sync_status), ("Paid", "Failed"))
-		comments = frappe.get_all(
-			"Comment", {"reference_doctype": "Invoice", "reference_name": inv}, pluck="content"
-		)
-		self.assertTrue(any("ERPNext sync failed" in c for c in comments))
+		self.assertTrue(doc.erpnext_sync_error)
 
 	def test_unbillable_and_unpaid_are_skipped(self):
 		billing_team(TEAM, gstin=GSTIN)

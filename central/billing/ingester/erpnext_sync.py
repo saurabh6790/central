@@ -7,7 +7,8 @@ ERPNext (the statutory accounting SOR). Cloud Billing stays the SOR for the
 customer-facing balance, so this sync is **strictly outbound** and **failure
 isolated**: an ERPNext outage never blocks or rolls back the customer invoice —
 it stays Paid, the failure is recorded, and the sync is retried with
-exponential backoff (3 attempts) before ops is alerted.
+exponential backoff (3 attempts). A sync that is still Failed after that is
+reported by the hourly operator alerts (`failed_accounting_syncs`).
 
 Corrections (refund credit notes, #15) flow *down* the same outbound channel;
 nothing is ever read back from ERPNext into billing.
@@ -144,14 +145,13 @@ def _promotional_part(inv) -> float:
 
 
 def _handle_failure(invoice: str, attempt: int, error: str) -> dict:
-	"""Record a failed attempt; schedule a backoff retry or alert ops. The
-	customer invoice is never rolled back — it stays Paid."""
+	"""Record a failed attempt and schedule a backoff retry, or mark the sync Failed for
+	the hourly operator alerts. The customer invoice is never rolled back — it stays Paid."""
 	values = {"erpnext_sync_attempts": attempt, "erpnext_sync_error": error[:1000]}
 	if attempt >= MAX_ATTEMPTS:
 		values["erpnext_sync_status"] = "Failed"
 		values["erpnext_next_retry_at"] = None
 		frappe.db.set_value("Invoice", invoice, values)
-		_alert_ops(invoice, error)
 		return {"failed": error, "attempts": attempt}
 
 	backoff = BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
@@ -398,16 +398,4 @@ def sales_invoice_pdf(sales_invoice: str) -> bytes:
 	settings = accounting_settings()
 	return connection.print_pdf(
 		"Sales Invoice", sales_invoice, settings.invoice_print_format, settings.invoice_letter_head
-	)
-
-
-def _alert_ops(invoice: str, error: str):
-	"""After the retry budget is spent, surface the failure to ops (not the
-	customer — their invoice is Paid and unaffected)."""
-	frappe.log_error(
-		title=f"ERPNext sync failed: {invoice}",
-		message=f"Sales Invoice sync for {invoice} failed after {MAX_ATTEMPTS} attempts: {error}",
-	)
-	frappe.get_doc("Invoice", invoice).add_comment(
-		"Info", f"ERPNext sync failed after {MAX_ATTEMPTS} attempts — queued for ops follow-up."
 	)

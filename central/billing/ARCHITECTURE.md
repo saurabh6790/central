@@ -476,6 +476,8 @@ A new service needs its own Item on the accounting system, with its SAC code, an
 
 `platform.alerts.notify_operators(title, alerts)` sends every billing alert for operators. No other billing code mails operators. Customer notifications use `platform.notifications` and do not change with these settings.
 
+Reconciliation and the accounting sync send no alert of their own. The hourly digest reports a payment attempt still in flight 24 hours after it started (`stale_attempts`), a capture whose invoice is still unpaid a day later (`unsettled_captures`), and an invoice whose accounting sync failed after its retries (`failed_accounting_syncs`).
+
 Configure it in **Billing Settings → Operator Alerts**:
 
 | Field | Purpose |

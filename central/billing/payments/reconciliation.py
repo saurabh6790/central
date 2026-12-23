@@ -10,13 +10,13 @@ terminal state on the gateway's answer rather than on a guess of ours.
 Terminal-state model (the resolved HITL decision — see issue #21):
 
   ambiguous = {initiated, authorised}     terminal = {captured, failed, refunded}
-  grace 30 min (let the webhook arrive) · alert after 24 h
+  grace 30 min (let the webhook arrive) · the hourly operator alerts report it after 24 h
   gateway success  -> settle via charges._settle_invoice (idempotent), captured
   gateway failure  -> failed (dunning retries; invoice stays Open)
   no transaction id -> we never heard back at all: re-send the same request with its
                        original key, which the gateway either replays or performs
-                       (ADR 0017). Too old for the key to dedupe -> alert, don't guess.
-  still pending     -> leave; alert ops past the threshold
+                       (ADR 0017). Too old for the key to dedupe -> leave it, don't guess.
+  still pending     -> leave
   provenance: resolved_by = reconciliation (vs webhook)
 
 A second, symmetric hole: the sync charge path lands an attempt at Captured and
@@ -51,7 +51,6 @@ _GATEWAY_FAILED = {
 _UNSETTLED_INVOICE = ("Outstanding", "Overdue")
 
 GRACE_MINUTES = 30
-ALERT_AFTER_HOURS = 24
 # A customer-present checkout (UPI collect, 3DS) may complete slowly; fail it only after this.
 CHECKOUT_OPEN_HOURS = 24
 # A top-up nobody paid within this long is expired, so it stops being asked about.
@@ -98,17 +97,11 @@ def reconcile_attempt(attempt_name: str, now=None) -> dict:
 		_resolve_failed(attempt, f"gateway_{status}", f"The gateway reports the payment as {status}.")
 		return {"attempt": attempt_name, "resolved": "Failed", "gateway_status": status}
 
-	# Still pending/unknown at the gateway — escalate if it has aged out.
-	now = frappe.utils.get_datetime(now or frappe.utils.now_datetime())
-	started = frappe.utils.get_datetime(attempt.initiated_at or attempt.creation)
-	age_hours = frappe.utils.time_diff_in_hours(now, started)
-	if age_hours >= ALERT_AFTER_HOURS:
-		_alert_ops(attempt, status)
-		return {"attempt": attempt_name, "unresolved": status, "alerted": True}
+	# Still pending at the gateway. The hourly operator alerts report it once it is stale.
 	return {"attempt": attempt_name, "unresolved": status}
 
 
-def reconcile_captured_attempt(attempt_name: str, now=None) -> dict:
+def reconcile_captured_attempt(attempt_name: str) -> dict:
 	"""Settle a Captured attempt whose invoice was never marked Paid (read-only).
 
 	The sync charge path (charges.pay_invoice) advances an attempt to Captured the
@@ -134,11 +127,7 @@ def reconcile_captured_attempt(attempt_name: str, now=None) -> dict:
 			_adapter(attempt.gateway).get_transaction_status(attempt.gateway_transaction_id) or ""
 		).lower()
 	if status not in _GATEWAY_SUCCESS:
-		now = frappe.utils.get_datetime(now or frappe.utils.now_datetime())
-		started = frappe.utils.get_datetime(attempt.initiated_at or attempt.creation)
-		if frappe.utils.time_diff_in_hours(now, started) >= ALERT_AFTER_HOURS:
-			_alert_ops(attempt, status or "unknown")
-			return {"attempt": attempt_name, "unresolved": status, "alerted": True}
+		# The hourly operator alerts report it as an unsettled capture after a day.
 		return {"attempt": attempt_name, "unresolved": status}
 
 	from central.billing.payments import charges
@@ -166,9 +155,7 @@ def run_reconciliation(now=None) -> list:
 	)
 
 	unsettled = _captured_unsettled_attempts(cutoff)
-	results += each_isolated(
-		"Reconciliation", "Payment Attempt", unsettled, lambda name: reconcile_captured_attempt(name, now=now)
-	)
+	results += each_isolated("Reconciliation", "Payment Attempt", unsettled, reconcile_captured_attempt)
 	results += reconcile_top_up_orders(now=now)
 	results += reconcile_pending_refunds()
 	return results
@@ -241,8 +228,9 @@ def _resolve_unanswered(attempt, now=None) -> dict:
 	either way there is exactly one charge and the attempt ends terminal.
 
 	Once the key is too old for the gateway to dedupe on, re-sending would be a second
-	charge, so we stop and ask a human. Marking it Failed instead would be worse: the
-	next retry mints a new key, and the card gets charged twice.
+	charge, so we leave it in flight for the hourly operator alerts to report. Marking it
+	Failed instead would be worse: the next retry mints a new key, and the card gets
+	charged twice.
 	"""
 	now = frappe.utils.get_datetime(now or frappe.utils.now_datetime())
 	started = frappe.utils.get_datetime(attempt.initiated_at or attempt.creation)
@@ -252,8 +240,7 @@ def _resolve_unanswered(attempt, now=None) -> dict:
 		return _resolve_checkout(attempt, age_hours)
 
 	if age_hours >= KEY_REPLAY_HOURS:
-		_alert_ops(attempt, "no transaction id, too old to re-send safely")
-		return {"attempt": attempt.name, "unresolved": "unanswered", "alerted": True}
+		return {"attempt": attempt.name, "unresolved": "unanswered"}
 
 	from central.billing.payments import charges
 
@@ -387,22 +374,3 @@ def _resolve_failed(attempt, failure_code: str, reason: str):
 	attempt.resolved_by = "Reconciliation"
 	charges.stamp_failure(attempt, {"failure_code": failure_code, "failure_reason": reason})
 	save_billing_record(attempt)
-
-
-def _alert_ops(attempt, gateway_status: str):
-	frappe.log_error(
-		title=f"Reconciliation: unresolved attempt {attempt.name}",
-		message=(
-			f"Payment Attempt {attempt.name} (invoice {attempt.invoice}) has been "
-			f"{attempt.status} for >= {ALERT_AFTER_HOURS}h; gateway reports "
-			f"'{gateway_status}'. Manual review needed."
-		),
-	)
-	if attempt.invoice:
-		try:
-			frappe.get_doc("Invoice", attempt.invoice).add_comment(
-				"Info",
-				f"Reconciliation could not resolve attempt {attempt.name} (gateway: {gateway_status}).",
-			)
-		except Exception:
-			pass

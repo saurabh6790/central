@@ -256,10 +256,10 @@ class TestUnansweredCharge(ReconTestBase):
 		self.assertEqual(frappe.db.get_value("Payment Attempt", attempt, "status"), "Failed")
 		self.assertEqual(frappe.db.get_value("Invoice", inv, "status"), "Outstanding")
 
-	def test_too_old_to_re_send_is_left_alone_and_alerted(self):
+	def test_too_old_to_re_send_is_left_alone(self):
 		# Past the gateway's key window, re-sending would be a second charge — and
 		# marking it Failed would let the next retry mint a new key and do the same.
-		# So it stays Initiated and a human is told.
+		# So it stays Initiated, and the hourly operator alerts report it as stale.
 		inv = self._open_invoice()
 		attempt = self._ambiguous_attempt(inv, txn=None, payment_method=self._card())
 		future = frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=30)
@@ -268,7 +268,7 @@ class TestUnansweredCharge(ReconTestBase):
 			out = reconciliation.reconcile_attempt(attempt, now=future)
 			adapter.charge.assert_not_called()
 
-		self.assertTrue(out["alerted"])
+		self.assertEqual(out["unresolved"], "unanswered")
 		self.assertEqual(frappe.db.get_value("Payment Attempt", attempt, "status"), "Initiated")
 
 	def test_pending_recent_is_left_unresolved(self):
@@ -278,18 +278,6 @@ class TestUnansweredCharge(ReconTestBase):
 			out = reconciliation.reconcile_attempt(attempt, now=frappe.utils.now_datetime())
 		self.assertEqual(out["unresolved"], "requires_action")
 		self.assertEqual(frappe.db.get_value("Payment Attempt", attempt, "status"), "Initiated")
-
-	def test_pending_aged_out_alerts_ops(self):
-		inv = self._open_invoice()
-		attempt = self._ambiguous_attempt(inv, minutes_old=60)
-		future = frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=30)
-		with gateway_status("Pending"):
-			out = reconciliation.reconcile_attempt(attempt, now=future)
-		self.assertTrue(out["alerted"])
-		comments = frappe.get_all(
-			"Comment", {"reference_doctype": "Invoice", "reference_name": inv}, pluck="content"
-		)
-		self.assertTrue(any("Reconciliation" in c for c in comments))
 
 
 class TestCapturedUnsettled(ReconTestBase):
@@ -314,7 +302,7 @@ class TestCapturedUnsettled(ReconTestBase):
 		inv = self._open_invoice()
 		attempt = self._captured_attempt(inv)
 		with gateway_status("requires_action"):
-			out = reconciliation.reconcile_captured_attempt(attempt, now=frappe.utils.now_datetime())
+			out = reconciliation.reconcile_captured_attempt(attempt)
 		self.assertEqual(out["unresolved"], "requires_action")
 		self.assertEqual(frappe.db.get_value("Invoice", inv, "status"), "Outstanding")
 
